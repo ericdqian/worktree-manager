@@ -473,6 +473,188 @@ fn setup_command_failure_leaves_worktree_for_inspection() {
     assert!(worktree_path(&repo, "feature-a").exists());
 }
 
+#[test]
+fn branch_flag_creates_a_slash_branch_from_origin_main_in_a_random_folder() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    write_config(&repo, r#"{"setupCommands":["echo setup > setup.txt"]}"#);
+    run_git(
+        &repo,
+        &["commit", "--allow-empty", "-m", "Local-only commit"],
+    );
+
+    let output = worktree_command(&repo)
+        .args(["--branch", "eq/feat/agent-task"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("branch: eq/feat/agent-task"))
+        .get_output()
+        .stdout
+        .clone();
+
+    let stdout = String::from_utf8(output).unwrap();
+    let folder_name = created_worktree_name(&stdout);
+    assert_eq!(folder_name.len(), 10);
+    assert!(worktree_path(&repo, folder_name).join("setup.txt").exists());
+    assert_eq!(
+        git_output(&repo, "refs/heads/eq/feat/agent-task"),
+        git_output(&repo, "refs/remotes/origin/main")
+    );
+}
+
+#[test]
+fn branch_flag_starts_new_branches_from_the_requested_base() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    run_git(&repo, &["branch", "release"]);
+    commit_with_date(&repo, "Unreleased commit", "2000-01-02T00:00:00Z");
+
+    worktree_command(&repo)
+        .args([
+            "--branch",
+            "eq/bug/fix",
+            "--base",
+            "release",
+            "--name",
+            "fix",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        git_output(&repo, "refs/heads/eq/bug/fix"),
+        git_output(&repo, "refs/heads/release")
+    );
+    assert!(worktree_path(&repo, "fix").exists());
+}
+
+#[test]
+fn base_flag_without_branch_skips_the_selector() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    commit_with_date(&repo, "Local commit", "2000-01-02T00:00:00Z");
+
+    worktree_command(&repo)
+        .args(["--name", "from-head", "--base", "HEAD"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        git_output(&repo, "refs/heads/from-head"),
+        git_output(&repo, "HEAD")
+    );
+}
+
+#[test]
+fn branch_flag_checks_out_an_existing_local_branch() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    commit_with_date(&repo, "Existing work", "2000-01-02T00:00:00Z");
+    run_git(&repo, &["branch", "eq/feat/existing"]);
+    run_git(&repo, &["reset", "--hard", "refs/remotes/origin/main"]);
+    let existing_tip = git_output(&repo, "refs/heads/eq/feat/existing");
+
+    let output = worktree_command(&repo)
+        .args(["--branch", "eq/feat/existing", "--name", "existing"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let created_path = reported_path(&String::from_utf8(output).unwrap(), "path: ");
+    assert_eq!(git_output(&created_path, "HEAD"), existing_tip);
+    assert_eq!(
+        git_output(&repo, "refs/heads/eq/feat/existing"),
+        existing_tip
+    );
+}
+
+#[test]
+fn branch_flag_reuses_the_worktree_that_has_the_branch_checked_out() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    let path_file = temp_dir.path().join("created-worktree-path");
+    let first_output = worktree_command(&repo)
+        .args(["--branch", "eq/feat/reused"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let first_path = reported_path(&String::from_utf8(first_output).unwrap(), "path: ");
+
+    let second_output = worktree_command(&repo)
+        .args(["--branch", "eq/feat/reused", "--created-path-file"])
+        .arg(&path_file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "using existing worktree for branch 'eq/feat/reused'",
+        ))
+        .get_output()
+        .stdout
+        .clone();
+
+    let second_path = reported_path(&String::from_utf8(second_output).unwrap(), "path: ");
+    assert_eq!(
+        fs::canonicalize(&second_path).unwrap(),
+        fs::canonicalize(&first_path).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(fs::read_to_string(&path_file).unwrap()).unwrap(),
+        fs::canonicalize(&first_path).unwrap()
+    );
+}
+
+#[test]
+fn branch_flag_reuses_the_primary_checkout() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+    let primary_branch = current_branch(&repo);
+
+    let output = worktree_command(&repo)
+        .args(["--branch", &primary_branch])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    assert_eq!(
+        fs::canonicalize(reported_path(&String::from_utf8(output).unwrap(), "path: ")).unwrap(),
+        fs::canonicalize(&repo).unwrap()
+    );
+}
+
+#[test]
+fn branch_flag_rejects_invalid_and_shorthand_branch_names() {
+    let temp_dir = tempdir().unwrap();
+    let repo = initialized_repo(&temp_dir);
+
+    for branch_name in ["bad..name", "@{-1}", "-dash"] {
+        worktree_command(&repo)
+            .arg(format!("--branch={branch_name}"))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("is not a valid branch name"));
+    }
+    assert!(!repo.join(".worktrees").exists());
+}
+
+#[test]
+fn shell_init_prints_cwt_wrapper() {
+    Command::cargo_bin("worktree-manager")
+        .unwrap()
+        .arg("shell-init")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cwt() {"))
+        .stdout(predicate::str::contains(
+            "worktree_path=\"$(command worktree-manager pick -- \"$@\")\" || return",
+        ));
+}
+
 fn worktree_command(cwd: &Path) -> Command {
     let mut command = Command::cargo_bin("worktree-manager").unwrap();
     command.current_dir(cwd);
@@ -542,6 +724,16 @@ fn git_output(repo: &Path, revision: &str) -> String {
         "git rev-parse {revision} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn current_branch(repo: &Path) -> String {
+    let output = ProcessCommand::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
 
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
