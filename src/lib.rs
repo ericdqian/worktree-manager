@@ -1,5 +1,10 @@
+pub mod github;
+pub mod navigation;
+pub mod picker;
+
 use rand::{Rng, distr::Alphanumeric};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fmt,
     fs::{self, File},
@@ -18,6 +23,7 @@ const BACKGROUND_SETUP_DIRECTORY: &str = "worktree-manager/setup";
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorktreeOutcome {
     pub name: String,
+    pub branch: String,
     pub path: PathBuf,
     pub config_missing: bool,
     pub setup_commands_run: usize,
@@ -46,6 +52,8 @@ pub struct WorktreeConfig {
 pub enum WorktreeBase {
     OriginMain,
     LocalBranch(String),
+    /// Any revision named with `--base`, passed to Git as written.
+    Revision(String),
 }
 
 impl WorktreeBase {
@@ -53,6 +61,22 @@ impl WorktreeBase {
         match self {
             Self::OriginMain => "refs/remotes/origin/main".to_string(),
             Self::LocalBranch(branch_name) => format!("refs/heads/{branch_name}"),
+            Self::Revision(revision) => revision.clone(),
+        }
+    }
+}
+
+/// The branch a new worktree checks out: a new branch started from a base, or one that exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeBranch {
+    New { name: String, base: WorktreeBase },
+    Existing(String),
+}
+
+impl WorktreeBranch {
+    fn name(&self) -> &str {
+        match self {
+            Self::New { name, .. } | Self::Existing(name) => name,
         }
     }
 }
@@ -62,6 +86,7 @@ impl fmt::Display for WorktreeBase {
         match self {
             Self::OriginMain => formatter.write_str("origin/main"),
             Self::LocalBranch(branch_name) => formatter.write_str(branch_name),
+            Self::Revision(revision) => formatter.write_str(revision),
         }
     }
 }
@@ -114,17 +139,36 @@ pub fn create_and_setup_worktree(
     create_and_setup_worktree_from_base(cwd, worktree_name, &WorktreeBase::OriginMain)
 }
 
+/// Creates a worktree whose folder and new branch share `worktree_name`.
 pub fn create_and_setup_worktree_from_base(
     cwd: &Path,
     worktree_name: &str,
     base: &WorktreeBase,
 ) -> Result<WorktreeOutcome, String> {
+    create_and_setup_worktree_on_branch(
+        cwd,
+        worktree_name,
+        &WorktreeBranch::New {
+            name: worktree_name.to_string(),
+            base: base.clone(),
+        },
+    )
+}
+
+/// Creates `.worktrees/<worktree_name>` on `worktree_branch` and runs the repository's setup.
+pub fn create_and_setup_worktree_on_branch(
+    cwd: &Path,
+    worktree_name: &str,
+    worktree_branch: &WorktreeBranch,
+) -> Result<WorktreeOutcome, String> {
     validate_worktree_name(worktree_name)?;
 
     let git_context = discover_git_context(cwd)?;
     ensure_head_exists(&git_context.repo_root)?;
-    ensure_base_exists(&git_context.repo_root, base)?;
-    ensure_branch_available(&git_context.repo_root, worktree_name)?;
+    if let WorktreeBranch::New { name, base } = worktree_branch {
+        ensure_base_exists(&git_context.repo_root, base)?;
+        ensure_branch_available(&git_context.repo_root, name)?;
+    }
 
     let worktree_path = derive_worktree_path(&git_context.repo_root, worktree_name);
     ensure_target_path_available(&worktree_path)?;
@@ -133,7 +177,7 @@ pub fn create_and_setup_worktree_from_base(
 
     // Keep generated worktrees out of status without changing tracked project files.
     ensure_worktree_directory_is_ignored(&git_context.repo_root)?;
-    create_worktree(&git_context.repo_root, worktree_name, &worktree_path, base)?;
+    create_worktree(&git_context.repo_root, &worktree_path, worktree_branch)?;
 
     let setup_commands_run = match &config {
         Some(config) => run_setup_commands(
@@ -155,11 +199,49 @@ pub fn create_and_setup_worktree_from_base(
 
     Ok(WorktreeOutcome {
         name: worktree_name.to_string(),
+        branch: worktree_branch.name().to_string(),
         path: worktree_path,
         config_missing: config.is_none(),
         setup_commands_run,
         background_setup,
     })
+}
+
+/// Decides whether `--branch` checks out an existing local branch or starts one from `base`.
+pub fn plan_worktree_branch(
+    cwd: &Path,
+    branch_name: &str,
+    base: WorktreeBase,
+) -> Result<WorktreeBranch, String> {
+    let git_context = discover_git_context(cwd)?;
+    // `--branch` would also expand shorthands such as `@{-1}`; only literal names are accepted.
+    let normalized_branch_name = git_output(
+        &git_context.repo_root,
+        &["check-ref-format", "--branch", branch_name],
+    )
+    .map_err(|_| format!("'{branch_name}' is not a valid branch name"))?;
+    if normalized_branch_name != branch_name {
+        return Err(format!("'{branch_name}' is not a valid branch name"));
+    }
+
+    Ok(
+        if local_branch_exists(&git_context.repo_root, branch_name)? {
+            WorktreeBranch::Existing(branch_name.to_string())
+        } else {
+            WorktreeBranch::New {
+                name: branch_name.to_string(),
+                base,
+            }
+        },
+    )
+}
+
+/// The worktree (linked or primary) that already has `branch_name` checked out, if any.
+pub fn find_branch_worktree(cwd: &Path, branch_name: &str) -> Result<Option<PathBuf>, String> {
+    Ok(navigation::list_worktrees(cwd)?
+        .into_iter()
+        .find(|worktree| worktree.branch == branch_name)
+        .map(|worktree| PathBuf::from(worktree.path)))
 }
 
 fn background_setup_for_commands(
@@ -431,27 +513,31 @@ fn ensure_base_exists(repo_root: &Path, base: &WorktreeBase) -> Result<(), Strin
     })
 }
 
-fn ensure_branch_available(repo_root: &Path, worktree_name: &str) -> Result<(), String> {
-    let branch_ref = format!("refs/heads/{worktree_name}");
+fn ensure_branch_available(repo_root: &Path, branch_name: &str) -> Result<(), String> {
+    if local_branch_exists(repo_root, branch_name)? {
+        return Err(format!("branch '{branch_name}' already exists"));
+    }
+
+    Ok(())
+}
+
+fn local_branch_exists(repo_root: &Path, branch_name: &str) -> Result<bool, String> {
+    let branch_ref = format!("refs/heads/{branch_name}");
     let output = Command::new("git")
         .args(["show-ref", "--verify", "--quiet"])
         .arg(&branch_ref)
         .current_dir(repo_root)
         .output()
-        .map_err(|error| format!("failed to check branch '{worktree_name}': {error}"))?;
+        .map_err(|error| format!("failed to check branch '{branch_name}': {error}"))?;
 
-    if output.status.success() {
-        return Err(format!("branch '{worktree_name}' already exists"));
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "failed to check branch '{branch_name}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
     }
-
-    if output.status.code() == Some(1) {
-        return Ok(());
-    }
-
-    Err(format!(
-        "failed to check branch '{worktree_name}': {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
 }
 
 fn ensure_target_path_available(worktree_path: &Path) -> Result<(), String> {
@@ -502,14 +588,23 @@ fn ensure_worktree_directory_is_ignored(repo_root: &Path) -> Result<(), String> 
 
 fn create_worktree(
     repo_root: &Path,
-    worktree_name: &str,
     worktree_path: &Path,
-    base: &WorktreeBase,
+    worktree_branch: &WorktreeBranch,
 ) -> Result<(), String> {
-    let status = Command::new("git")
-        .args(["worktree", "add", "-b", worktree_name])
-        .arg(worktree_path)
-        .arg(base.reference())
+    let mut git_command = Command::new("git");
+    git_command.args(["worktree", "add"]);
+    match worktree_branch {
+        WorktreeBranch::New { name, base } => {
+            git_command
+                .args(["-b", name])
+                .arg(worktree_path)
+                .arg(base.reference());
+        }
+        WorktreeBranch::Existing(name) => {
+            git_command.arg(worktree_path).arg(name);
+        }
+    }
+    let status = git_command
         .current_dir(repo_root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -570,6 +665,13 @@ fn shell_command(setup_command: &str) -> Command {
         command.args(["-c", setup_command]);
         command
     }
+}
+
+pub(crate) fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {

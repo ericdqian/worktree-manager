@@ -6,9 +6,14 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 use worktree_manager::{
-    BACKGROUND_SETUP_WORKER_COMMAND, CONFIG_FILE_NAME, WorktreeBase,
-    create_and_setup_worktree_from_base, current_worktree_base, generate_random_name,
-    list_worktree_bases, remove_current_worktree, resolve_worktree_name,
+    BACKGROUND_SETUP_WORKER_COMMAND, CONFIG_FILE_NAME, WorktreeBase, WorktreeOutcome,
+    create_and_setup_worktree_from_base, create_and_setup_worktree_on_branch,
+    current_worktree_base, find_branch_worktree, generate_random_name, list_worktree_bases,
+    navigation::pick_worktree,
+    picker::{
+        accept_action, format_query_output, record_query_resolution, resolve_query, run_picker,
+    },
+    plan_worktree_branch, remove_current_worktree, resolve_worktree_name,
     run_background_setup_worker, start_background_setup,
 };
 
@@ -43,6 +48,13 @@ dwt() {
   command worktree-manager remove-current "$@" || return
   # Close the shell only after the worktree has been removed.
   exit 0
+}
+
+cwt() {
+  local worktree_path
+  worktree_path="$(command worktree-manager pick -- "$@")" || return
+  [ -n "$worktree_path" ] || return 0
+  cd -- "$worktree_path"
 }"#;
 
 #[derive(Parser)]
@@ -55,9 +67,19 @@ struct Cli {
     #[command(subcommand)]
     command: Option<CliCommand>,
 
-    /// Name the new worktree instead of generating one.
+    /// Name the new worktree's folder instead of generating one. Without --branch, the new
+    /// branch gets the same name.
     #[arg(short, long, value_name = "NAME")]
     name: Option<String>,
+
+    /// Check out this branch (slashes allowed) without prompting: reuse a worktree that already
+    /// has it checked out, check out an existing local branch, or create it from --base.
+    #[arg(short, long, value_name = "BRANCH")]
+    branch: Option<String>,
+
+    /// Start a new branch from this revision instead of prompting (default with --branch: origin/main).
+    #[arg(long, value_name = "REF")]
+    base: Option<String>,
 
     #[arg(long, hide = true, value_name = "PATH")]
     created_path_file: Option<std::path::PathBuf>,
@@ -75,6 +97,20 @@ enum CliCommand {
     /// Print the zsh/bash integration script.
     ShellInit,
 
+    /// Print the path of an existing worktree chosen by path, branch, PR or picker.
+    ///
+    /// Exact paths and branch names match directly. A PR number, #number or URL resolves to its
+    /// head branch through `gh`. Anything else opens an fzf picker over the repository's
+    /// worktrees, where pasted PRs are resolved live. Prints nothing when cancelled.
+    Pick {
+        #[arg(allow_hyphen_values = true)]
+        query: Option<String>,
+    },
+
+    /// Live-lookup fzf picker over caller-provided rows (used by tmux navigation).
+    #[command(subcommand)]
+    Picker(PickerCommand),
+
     #[command(name = BACKGROUND_SETUP_WORKER_COMMAND, hide = true)]
     RunBackgroundSetup {
         #[arg(long)]
@@ -91,9 +127,47 @@ enum CliCommand {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum PickerCommand {
+    /// Run fzf over the snapshot next to --data; fzf's stdout and exit status pass through.
+    Run {
+        /// Rows JSON file; candidates.txt and options.json sit in the same directory.
+        #[arg(long, value_name = "ROWS_JSON")]
+        data: PathBuf,
+
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        query: String,
+
+        /// The fzf command line, for example `fzf --prompt='> '`.
+        #[arg(last = true, required = true)]
+        fzf_command: Vec<String>,
+    },
+
+    /// Print the rows matching a reload-mode query (called by fzf bindings).
+    Query {
+        #[arg(long, value_name = "ROWS_JSON")]
+        data: PathBuf,
+
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        query: String,
+    },
+
+    /// Print fzf's Enter action for the selected row (called by fzf bindings).
+    Accept {
+        #[arg(long, value_name = "ROWS_JSON")]
+        data: PathBuf,
+
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        selected: String,
+
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        query: String,
+    },
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit_code) => exit_code,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
@@ -101,17 +175,28 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Some(CliCommand::RemoveCurrent { force }) => {
             let cwd =
                 env::current_dir().map_err(|error| format!("failed to determine cwd: {error}"))?;
-            return remove_current_worktree(&cwd, force);
+            remove_current_worktree(&cwd, force)?;
+            return Ok(ExitCode::SUCCESS);
         }
         Some(CliCommand::ShellInit) => {
             println!("{SHELL_INIT}");
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
+        Some(CliCommand::Pick { query }) => {
+            let cwd =
+                env::current_dir().map_err(|error| format!("failed to determine cwd: {error}"))?;
+            if let Some(worktree_path) = pick_worktree(&cwd, query.as_deref().unwrap_or_default())?
+            {
+                println!("{worktree_path}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(CliCommand::Picker(picker_command)) => return run_picker_command(picker_command),
         Some(CliCommand::RunBackgroundSetup {
             repository_root,
             worktree_path,
@@ -124,21 +209,56 @@ fn run(cli: Cli) -> Result<(), String> {
                 &status_path,
                 &setup_commands,
             )?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         None => {}
     }
 
     let cwd = env::current_dir().map_err(|error| format!("failed to determine cwd: {error}"))?;
-    let Some(base) = prompt_worktree_base(&cwd)? else {
-        return Ok(());
-    };
     let worktree_name = cli
         .name
         .as_deref()
         .map(resolve_worktree_name)
         .unwrap_or_else(generate_random_name);
-    let outcome = create_and_setup_worktree_from_base(&cwd, &worktree_name, &base)?;
+    let requested_base = cli.base.map(WorktreeBase::Revision);
+    let outcome = match cli.branch {
+        Some(branch_name) => {
+            if let Some(existing_worktree_path) = find_branch_worktree(&cwd, &branch_name)? {
+                if let Some(created_path_file) = &cli.created_path_file {
+                    write_created_path(created_path_file, &existing_worktree_path)?;
+                }
+                println!("using existing worktree for branch '{branch_name}'");
+                println!("path: {}", existing_worktree_path.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let worktree_branch = plan_worktree_branch(
+                &cwd,
+                &branch_name,
+                requested_base.unwrap_or(WorktreeBase::OriginMain),
+            )?;
+            create_and_setup_worktree_on_branch(&cwd, &worktree_name, &worktree_branch)?
+        }
+        None => {
+            let selected_base = match requested_base {
+                Some(requested_base) => requested_base,
+                None => match prompt_worktree_base(&cwd)? {
+                    Some(selected_base) => selected_base,
+                    None => return Ok(ExitCode::SUCCESS),
+                },
+            };
+            create_and_setup_worktree_from_base(&cwd, &worktree_name, &selected_base)?
+        }
+    };
+    start_background_setup_and_report(&outcome, cli.created_path_file.as_deref())?;
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn start_background_setup_and_report(
+    outcome: &WorktreeOutcome,
+    created_path_file: Option<&Path>,
+) -> Result<(), String> {
     let background_setup = outcome
         .background_setup
         .as_ref()
@@ -155,11 +275,12 @@ fn run(cli: Cli) -> Result<(), String> {
         eprintln!("warning: {CONFIG_FILE_NAME} not found; skipping setup commands");
     }
 
-    if let Some(created_path_file) = cli.created_path_file {
-        write_created_path(&created_path_file, &outcome.path)?;
+    if let Some(created_path_file) = created_path_file {
+        write_created_path(created_path_file, &outcome.path)?;
     }
 
     println!("created worktree '{}'", outcome.name);
+    println!("branch: {}", outcome.branch);
     println!("path: {}", outcome.path.display());
 
     if outcome.setup_commands_run > 0 {
@@ -176,6 +297,40 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn run_picker_command(picker_command: PickerCommand) -> Result<ExitCode, String> {
+    match picker_command {
+        PickerCommand::Run {
+            data,
+            query,
+            fzf_command,
+        } => {
+            let fzf_result = run_picker(&data, &query, &fzf_command, Stdio::inherit())?;
+            // Callers read fzf's own exit status, such as 1 for --expect keys with no match.
+            Ok(ExitCode::from(
+                fzf_result
+                    .status
+                    .code()
+                    .and_then(|exit_code| u8::try_from(exit_code).ok())
+                    .unwrap_or(2),
+            ))
+        }
+        PickerCommand::Query { data, query } => {
+            let query_resolution = resolve_query(&data, &query)?;
+            record_query_resolution(&data, &query, &query_resolution)?;
+            println!("{}", format_query_output(&query_resolution));
+            Ok(ExitCode::SUCCESS)
+        }
+        PickerCommand::Accept {
+            data,
+            selected,
+            query,
+        } => {
+            println!("{}", accept_action(&data, &query, &selected)?);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn prompt_worktree_base(cwd: &Path) -> Result<Option<WorktreeBase>, String> {
