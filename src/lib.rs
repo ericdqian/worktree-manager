@@ -19,6 +19,7 @@ pub const BACKGROUND_SETUP_WORKER_COMMAND: &str = "__run-background-setup";
 const WORKTREE_DIRECTORY_NAME: &str = ".worktrees";
 const WORKTREE_IGNORE_PATTERN: &str = "/.worktrees/";
 const BACKGROUND_SETUP_DIRECTORY: &str = "worktree-manager/setup";
+const SETUP_LOCK_REASON: &str = "worktree-manager setup incomplete";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorktreeOutcome {
@@ -164,38 +165,50 @@ pub fn create_and_setup_worktree_on_branch(
     validate_worktree_name(worktree_name)?;
 
     let git_context = discover_git_context(cwd)?;
-    ensure_head_exists(&git_context.repo_root)?;
+    let calling_checkout = &git_context.repo_root;
+    ensure_head_exists(calling_checkout)?;
     if let WorktreeBranch::New { name, base } = worktree_branch {
-        ensure_base_exists(&git_context.repo_root, base)?;
-        ensure_branch_available(&git_context.repo_root, name)?;
+        ensure_base_exists(calling_checkout, base)?;
+        ensure_branch_available(calling_checkout, name)?;
     }
 
-    let worktree_path = derive_worktree_path(&git_context.repo_root, worktree_name);
+    let primary_checkout = primary_checkout(calling_checkout)?;
+    let worktree_path = derive_worktree_path(&primary_checkout, worktree_name);
     ensure_target_path_available(&worktree_path)?;
 
-    let config = load_config(&git_context.repo_root)?;
+    let config = load_config(&primary_checkout)?;
+    let setup_required = config.as_ref().is_some_and(|config| {
+        !config.setup_commands.is_empty() || !config.background_setup_commands.is_empty()
+    });
 
     // Keep generated worktrees out of status without changing tracked project files.
-    ensure_worktree_directory_is_ignored(&git_context.repo_root)?;
-    create_worktree(&git_context.repo_root, &worktree_path, worktree_branch)?;
+    ensure_worktree_directory_is_ignored(&primary_checkout)?;
+    // Git registers the lock with the checkout, before another invocation can reuse it.
+    create_worktree(
+        calling_checkout,
+        &worktree_path,
+        worktree_branch,
+        setup_required,
+    )?;
 
     let setup_commands_run = match &config {
-        Some(config) => run_setup_commands(
-            &git_context.repo_root,
-            &worktree_path,
-            &config.setup_commands,
-        )?,
+        Some(config) => {
+            run_setup_commands(&primary_checkout, &worktree_path, &config.setup_commands)?
+        }
         None => 0,
     };
     let background_setup = match &config {
         Some(config) => background_setup_for_commands(
-            &git_context.repo_root,
+            &primary_checkout,
             &worktree_path,
             worktree_name,
             &config.background_setup_commands,
         )?,
         None => None,
     };
+    if setup_required && background_setup.is_none() {
+        unlock_setup_worktree(&primary_checkout, &worktree_path)?;
+    }
 
     Ok(WorktreeOutcome {
         name: worktree_name.to_string(),
@@ -205,6 +218,20 @@ pub fn create_and_setup_worktree_on_branch(
         setup_commands_run,
         background_setup,
     })
+}
+
+fn primary_checkout(calling_checkout: &Path) -> Result<PathBuf, String> {
+    // Git lists the primary checkout (or bare repository) first.
+    let primary_checkout = navigation::list_worktrees(calling_checkout)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Git did not report a primary checkout".to_string())?;
+    if primary_checkout.bare {
+        // A bare repository has no primary checkout to provide the setup files.
+        return Ok(calling_checkout.to_path_buf());
+    }
+
+    Ok(PathBuf::from(primary_checkout.path))
 }
 
 /// Decides whether `--branch` checks out an existing local branch or starts one from `base`.
@@ -238,10 +265,51 @@ pub fn plan_worktree_branch(
 
 /// The worktree (linked or primary) that already has `branch_name` checked out, if any.
 pub fn find_branch_worktree(cwd: &Path, branch_name: &str) -> Result<Option<PathBuf>, String> {
-    Ok(navigation::list_worktrees(cwd)?
+    let Some(worktree) = navigation::list_worktrees(cwd)?
         .into_iter()
-        .find(|worktree| worktree.branch == branch_name)
-        .map(|worktree| PathBuf::from(worktree.path)))
+        .find(|worktree| !worktree.branch.is_empty() && worktree.branch == branch_name)
+    else {
+        return Ok(None);
+    };
+    let worktree_path = PathBuf::from(worktree.path);
+    if worktree.lock_reason.as_deref() == Some("initializing") {
+        return Err(format!(
+            "Git is still initializing the worktree at '{}'; retry when the checkout is complete",
+            worktree_path.display()
+        ));
+    }
+    if worktree.prunable || !worktree_path.is_dir() || !worktree_path.join(".git").exists() {
+        return Err(format!(
+            "Git lists an unavailable worktree for branch '{branch_name}' at '{}'. If it moved, run `git worktree repair <new-path>`. If it was deleted, review `git worktree list` and `git worktree prune --dry-run --expire now` before pruning",
+            worktree_path.display()
+        ));
+    }
+    if worktree.lock_reason.as_deref() == Some(SETUP_LOCK_REASON) {
+        return Err(format!(
+            "setup is incomplete or in progress for the worktree at '{}'. If setup failed, inspect the checkout and finish setup before running `git worktree unlock <path>`, or unlock and remove it before retrying",
+            worktree_path.display()
+        ));
+    }
+
+    Ok(Some(worktree_path))
+}
+
+fn unlock_setup_worktree(repository_root: &Path, worktree_path: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["worktree", "unlock", "--"])
+        .arg(worktree_path)
+        .current_dir(repository_root)
+        .output()
+        .map_err(|error| format!("failed to start git worktree unlock: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to unlock worktree at '{}': {}",
+            worktree_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
 }
 
 fn background_setup_for_commands(
@@ -314,7 +382,11 @@ pub fn start_background_setup(
     configure_detached_process(&mut command);
 
     match command.spawn() {
-        Ok(child) => Ok(child.id()),
+        Ok(child) => {
+            // A successful launch allows reuse while the optional commands run.
+            unlock_setup_worktree(&setup.repository_root, &setup.worktree_path)?;
+            Ok(child.id())
+        }
         Err(error) => {
             let message = format!(
                 "failed to start background setup worker {}: {error}",
@@ -587,12 +659,16 @@ fn ensure_worktree_directory_is_ignored(repo_root: &Path) -> Result<(), String> 
 }
 
 fn create_worktree(
-    repo_root: &Path,
+    calling_checkout: &Path,
     worktree_path: &Path,
     worktree_branch: &WorktreeBranch,
+    setup_required: bool,
 ) -> Result<(), String> {
     let mut git_command = Command::new("git");
     git_command.args(["worktree", "add"]);
+    if setup_required {
+        git_command.args(["--lock", "--reason", SETUP_LOCK_REASON]);
+    }
     match worktree_branch {
         WorktreeBranch::New { name, base } => {
             git_command
@@ -605,7 +681,7 @@ fn create_worktree(
         }
     }
     let status = git_command
-        .current_dir(repo_root)
+        .current_dir(calling_checkout)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

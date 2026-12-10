@@ -13,6 +13,9 @@ use std::{
 pub struct WorktreeEntry {
     pub path: String,
     pub branch: String,
+    pub bare: bool,
+    pub prunable: bool,
+    pub lock_reason: Option<String>,
 }
 
 /// Returns the selected worktree path, or `None` when the picker was cancelled.
@@ -58,8 +61,8 @@ pub fn parse_worktree_list(porcelain_output: &str) -> Vec<WorktreeEntry> {
         .split("\0\0")
         .filter_map(|worktree_record| {
             let worktree_fields: BTreeMap<&str, &str> = worktree_record
-                .split('\0')
-                .filter_map(|field| field.split_once(' '))
+                .split_terminator('\0')
+                .map(|field| field.split_once(' ').unwrap_or((field, "")))
                 .collect();
             let worktree_path = worktree_fields.get("worktree")?;
             let branch_reference = worktree_fields.get("branch").copied().unwrap_or_default();
@@ -70,6 +73,11 @@ pub fn parse_worktree_list(porcelain_output: &str) -> Vec<WorktreeEntry> {
                     .strip_prefix("refs/heads/")
                     .unwrap_or(branch_reference)
                     .to_string(),
+                bare: worktree_fields.contains_key("bare"),
+                prunable: worktree_fields.contains_key("prunable"),
+                lock_reason: worktree_fields
+                    .get("locked")
+                    .map(|reason| reason.to_string()),
             })
         })
         .collect()
@@ -231,10 +239,16 @@ mod tests {
                 WorktreeEntry {
                     path: "/feature checkout".to_string(),
                     branch: "feature".to_string(),
+                    bare: false,
+                    prunable: false,
+                    lock_reason: None,
                 },
                 WorktreeEntry {
                     path: "/detached checkout".to_string(),
                     branch: String::new(),
+                    bare: false,
+                    prunable: false,
+                    lock_reason: None,
                 },
             ]
         );

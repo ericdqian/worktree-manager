@@ -109,16 +109,19 @@ worktree-manager --branch eq/feat/new-picker --base origin/main
 ```
 
 - If a worktree (linked or the primary checkout) already has the branch checked
-  out, the CLI prints `path: <that worktree>` and succeeds without creating
-  anything or running setup commands.
+  out and is available, the CLI prints `path: <that worktree>` and reuses it.
+  A missing checkout or incomplete setup produces an error with recovery steps.
 - If the branch exists locally, the new worktree checks it out; `--base` is
   ignored.
 - Otherwise the branch is created from `--base`, which defaults to
-  `origin/main` and accepts any revision Git understands.
+  `origin/main` and accepts a Git revision such as `HEAD` from the calling
+  checkout.
 
 `--base` without `--branch` also skips the selector and creates a branch named
-after the worktree from that revision. Every successful run prints a
-`path: <worktree>` line, and `wt` changes into it.
+after the worktree from that revision. New worktrees and their setup config are
+located relative to the primary checkout. Repositories cloned as bare have no
+primary checkout, so creation from a linked checkout uses that checkout instead.
+Every successful run prints a `path: <worktree>` line, and `wt` changes into it.
 
 ## Finding Worktrees
 
@@ -212,12 +215,16 @@ Place `agent-worktree.config.json` at the repository root:
 `setupCommands` run sequentially in the new worktree through the platform shell.
 Command output streams directly to the terminal. If a command fails, the CLI
 returns a nonzero exit code and leaves the worktree in place for inspection.
+Git keeps the worktree locked during setup and after a foreground failure, so
+`--branch` can report incomplete setup on a retry. After a failure, finish setup
+manually and run `git worktree unlock <path>` to allow reuse. To start over,
+unlock the worktree, then remove it with Git before rerunning the command.
 
 `backgroundSetupCommands` also run sequentially, but in a detached worker after
 all foreground setup commands succeed. This is useful for slow dependency
 operations such as `cargo fetch`, `npm install`, or `pnpm install`. The CLI
-returns as soon as the worker starts, allowing the `wt` shell integration to
-enter the new worktree while dependencies install.
+unlocks the worktree and returns as soon as the worker starts, allowing the `wt`
+shell integration to enter the new worktree while dependencies install.
 
 Background command output is written to a log under the repository's Git
 metadata instead of being mixed into the terminal. The CLI prints the log and
